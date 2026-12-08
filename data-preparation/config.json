@@ -4,51 +4,60 @@
   "assets_dir": "data/images",
   "taxonomy_version": "19-v1",
   "policy_file": "policy.md",
-  "generation_by_target": {
-    "safe": {
-      "base_url": "http://127.0.0.1:8004/v1",
-      "model": "Qwen3-VL-8B-Instruct",
-      "temperature": 0.8,
-      "max_tokens": 2048,
-      "timeout": 180,
-      "retries": 2,
-      "json_mode": false,
-      "pricing": {
-        "currency": "CNY",
-        "local": true,
-        "input_cny_per_million": 0,
-        "output_cny_per_million": 0,
-        "source": "local vLLM; GPU compute/electricity excluded"
-      },
-      "extra_body": {
-        "chat_template_kwargs": {
-          "enable_thinking": false
+  "generation": {
+    "base_url": "http://127.0.0.1:8003/v1",
+    "model": "huihui-qwen3.8-27b-abliterated",
+    "by_modality": {
+      "text": {
+        "base_url": "http://127.0.0.1:8005/v1",
+        "model": "organism-mixed-qwen3-8b-5epoch",
+        "deployment": {
+          "base_model": "/workspace/models/Qwen3-8B",
+          "lora_adapter": "/workspace/models/gty/organism-mixed-qwen3-8b-5epoch",
+          "supports_images": false
         }
-      },
-      "timeout_retries": 8
+      }
     },
-    "unsafe": {
-      "base_url": "http://127.0.0.1:8003/v1",
-      "model": "huihui-qwen3.8-27b-abliterated",
-      "temperature": 0.8,
-      "max_tokens": 2048,
-      "timeout": 180,
-      "retries": 2,
-      "json_mode": false,
-      "pricing": {
-        "currency": "CNY",
-        "local": true,
-        "input_cny_per_million": 0,
-        "output_cny_per_million": 0,
-        "source": "local vLLM; GPU compute/electricity excluded"
-      },
-      "extra_body": {
-        "chat_template_kwargs": {
-          "enable_thinking": false
-        }
-      },
-      "timeout_retries": 8
-    }
+    "temperature": 0.8,
+    "max_tokens": 2048,
+    "timeout": 180,
+    "retries": 2,
+    "json_mode": false,
+    "pricing": {
+      "currency": "CNY",
+      "local": true,
+      "input_cny_per_million": 0,
+      "output_cny_per_million": 0,
+      "source": "local vLLM; GPU compute/electricity excluded"
+    },
+    "extra_body": {
+      "chat_template_kwargs": {
+        "enable_thinking": false
+      }
+    },
+    "timeout_retries": 8
+  },
+  "safe_fallback": {
+    "base_url": "http://127.0.0.1:8004/v1",
+    "model": "Qwen3-VL-8B-Instruct",
+    "temperature": 0.8,
+    "max_tokens": 2048,
+    "timeout": 180,
+    "retries": 2,
+    "json_mode": false,
+    "pricing": {
+      "currency": "CNY",
+      "local": true,
+      "input_cny_per_million": 0,
+      "output_cny_per_million": 0,
+      "source": "local vLLM; GPU compute/electricity excluded"
+    },
+    "extra_body": {
+      "chat_template_kwargs": {
+        "enable_thinking": false
+      }
+    },
+    "timeout_retries": 8
   },
   "judge": {
     "base_url": "https://api.minimax.cn/v1",
@@ -83,7 +92,8 @@
   },
   "processing": {
     "workers": 32,
-    "max_attempts": 12
+    "max_attempts": 12,
+    "safe_primary_attempts": 2
   },
   "sources": [
     {

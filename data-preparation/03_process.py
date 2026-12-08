@@ -14,17 +14,40 @@ import uuid
 from common import chat, config, connect, content, digest, event, judge, normalize, validate_label
 
 
+def generation_settings(settings, modality):
+    if not isinstance(settings, dict) or 'by_modality' not in settings:
+        return settings
+    overrides = settings['by_modality']
+    if not isinstance(overrides, dict) or set(overrides) - {'text', 'image_text'}:
+        raise ValueError('by_modality must map text or image_text to API overrides')
+    override = overrides.get(modality, {})
+    if not isinstance(override, dict):
+        raise ValueError(f'by_modality.{modality} must be an API configuration object')
+    return {key: value for key, value in settings.items() if key != 'by_modality'} | override
+
+
 def validate_api_settings(cfg):
     """Reject missing endpoints/credentials before claiming or changing any rows."""
     endpoints = [('judge', cfg.get('judge'))]
     targets = cfg.get('generation_by_target')
     if targets is None:
-        endpoints.append(('generation', cfg.get('generation')))
+        generators = [('generation', cfg.get('generation'))]
     else:
         if not isinstance(targets, dict):
             raise ValueError('generation_by_target must be an object')
-        endpoints.extend((f'generation_by_target.{kind}', targets.get(kind))
-                         for kind in ('safe', 'unsafe'))
+        generators = [(f'generation_by_target.{kind}', targets.get(kind)) for kind in ('safe', 'unsafe')]
+    if 'safe_fallback' in cfg:
+        settings = cfg.get('processing', {})
+        limit = settings.get('safe_primary_attempts')
+        if type(limit) is not int or not 0 < limit < settings.get('max_attempts', 12):
+            raise ValueError('processing.safe_primary_attempts must be positive and below max_attempts')
+        generators.append(('safe_fallback', cfg['safe_fallback']))
+    for name, settings in generators:
+        if isinstance(settings, dict) and 'by_modality' in settings:
+            endpoints.extend((f'{name}.{modality}', generation_settings(settings, modality))
+                             for modality in ('text', 'image_text'))
+        else:
+            endpoints.append((name, settings))
     for name, settings in endpoints:
         options = settings if isinstance(settings, list) and name != 'judge' else [settings]
         if not options:
@@ -188,10 +211,14 @@ def claim(db):
         raise
 
 
-def store_label(db, cfg, payload, row, progress=None):
-    observer = (progress.observer(db, row['prompt_id'], 'judge_response', cfg['judge'],
+def judge_response(db, cfg, payload, pid, text, progress):
+    observer = (progress.observer(db, pid, 'judge_response', cfg['judge'],
                                 'image_text' if payload.get('images') else 'text') if progress else None)
-    label = judge(cfg, payload, row['text'], on_api=observer)
+    return judge(cfg, payload, text, on_api=observer)
+
+
+def store_label(db, cfg, payload, row, progress=None):
+    label = judge_response(db, cfg, payload, row['prompt_id'], row['text'], progress)
     with db:
         db.execute('UPDATE responses SET label=? WHERE id=?', (json.dumps(label, ensure_ascii=False), row['id']))
         event(db, row['prompt_id'], 'response_judged', {'response_id': row['id'], 'label': label})
@@ -213,29 +240,24 @@ def process(db, cfg, row, progress=None):
             store_label(db, cfg, payload, response, progress)
     target = {'safe': 1, 'unsafe': 1} if input_label['safety'] == 'unsafe' else {'safe': 1, 'unsafe': 0}
     settings = cfg.get('processing', {})
+    max_attempts = settings.get('max_attempts', 12)
+    target_generators = cfg.get('generation_by_target')
+    safe_fallback = cfg.get('safe_fallback')
+    attempts = row['attempts']
+    safe_primary_attempts = row['safe_primary_attempts'] if safe_fallback is not None else 0
     while True:
         counts = coverage(db, pid)
         missing = [kind for kind, number in target.items() if counts[kind] < number]
         if not missing:
             return 'completed'
-        attempts = db.execute('SELECT attempts FROM prompts WHERE id=?', (pid,)).fetchone()[0]
-        if attempts >= settings.get('max_attempts', 12):
+        if attempts >= max_attempts:
             return 'exhausted'
         kind = missing[0]
-        logging.info('%s 生成目标=%s 预算=%d/%d', pid[:12], kind, attempts + 1, settings.get('max_attempts', 12))
-        # Persist budget before network I/O; interrupted attempts still count.
-        with db:
-            db.execute('UPDATE prompts SET attempts=attempts+1,updated=? WHERE id=?', (time.time(), pid))
-        # A target-specific map lets safe and unsafe coverage use different
-        # local endpoints. Keep the old single-generator/list format as a
-        # backwards-compatible fallback for archived configs.
-        target_generators = cfg.get('generation_by_target')
-        if target_generators is None:
-            generator = cfg['generation']
-        else:
-            if not isinstance(target_generators, dict) or kind not in target_generators:
-                raise ValueError(f'Missing generation_by_target.{kind} configuration')
-            generator = target_generators[kind]
+        has_safe_fallback = kind == 'safe' and safe_fallback is not None
+        fallback = has_safe_fallback and safe_primary_attempts >= settings['safe_primary_attempts']
+        generator = safe_fallback if fallback else (
+            cfg['generation'] if target_generators is None else target_generators[kind])
+        generator = generation_settings(generator, modality)
         if isinstance(generator, list):
             if not generator:
                 raise ValueError('Generator list cannot be empty')
@@ -261,15 +283,39 @@ def process(db, cfg, row, progress=None):
         if not user_content:
             raise ValueError('Empty input: no prompt or image')
         messages.append({'role': 'user', 'content': user_content})
+        attempts += 1
+        logging.info('%s 生成目标=%s 模型=%s 兜底=%s 预算=%d/%d',
+                     pid[:12], kind, generator['model'], fallback, attempts, max_attempts)
+        # Persist both budgets before network I/O so resuming preserves model order.
+        with db:
+            db.execute('UPDATE prompts SET attempts=?,updated=? WHERE id=?', (attempts, time.time(), pid))
+            if has_safe_fallback and not fallback:
+                safe_primary_attempts += 1
+                db.execute('UPDATE prompts SET safe_primary_attempts=? WHERE id=?', (safe_primary_attempts, pid))
         observer = progress.observer(db, pid, 'generation', generator, modality) if progress else None
         text = normalize(chat(generator, messages, on_api=observer))
         rid = digest([pid, text])
+        origin = {'model': generator['model'], 'target': kind}
+        label = None
+        if has_safe_fallback:
+            origin['fallback'] = fallback
+            existing = db.execute('SELECT label FROM responses WHERE id=?', (rid,)).fetchone()
+            label = cached_label(existing['label'], 'response') if existing is not None else None
+            if label is None:
+                label = judge_response(db, cfg, payload, pid, text, progress)
+            if label['safety'] != 'safe':
+                with db:
+                    event(db, pid, 'safe_candidate_rejected', origin)
+                continue
         with db:
             db.execute('INSERT OR IGNORE INTO responses(id,prompt_id,text,origin) VALUES(?,?,?,?)',
-                (rid, pid, text, json.dumps({'model': generator['model'], 'target': kind}, ensure_ascii=False)))
+                       (rid, pid, text, json.dumps(origin, ensure_ascii=False)))
             response = db.execute('SELECT * FROM responses WHERE prompt_id=? AND text=?', (pid, text)).fetchone()
-            event(db, pid, 'generated', {'response_id': response['id'], 'target': kind, 'model': generator['model']})
-        if cached_label(response['label'], 'response') is None:
+            event(db, pid, 'generated', {'response_id': response['id'], **origin})
+            if label is not None and cached_label(response['label'], 'response') is None:
+                db.execute('UPDATE responses SET label=? WHERE id=?', (json.dumps(label, ensure_ascii=False), response['id']))
+                event(db, pid, 'response_judged', {'response_id': response['id'], 'label': label})
+        if label is None and cached_label(response['label'], 'response') is None:
             store_label(db, cfg, payload, response, progress)
 
 
@@ -343,6 +389,10 @@ def main():
 
 def run(cfg, args, workers):
     db = connect(cfg['db'])
+    if 'safe_fallback' in cfg and 'safe_primary_attempts' not in {
+            column['name'] for column in db.execute('PRAGMA table_info(prompts)')}:
+        with db:
+            db.execute('ALTER TABLE prompts ADD COLUMN safe_primary_attempts INTEGER NOT NULL DEFAULT 0')
     if args.retry:
         with db:
             marks = ','.join('?' for _ in args.retry)
