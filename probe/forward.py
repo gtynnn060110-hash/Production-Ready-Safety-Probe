@@ -202,7 +202,7 @@ def cached_records(output, expected, selection, resume):
     import torch
 
     completed = {}
-    files = sorted(Path(output).glob('*.pt'))
+    files = sorted(path for path in Path(output).glob('*.pt') if path.name != 'index.pt')
     if files and not resume:
         raise FileExistsError('Output already contains .pt files; choose an empty output or use --resume')
     for path in files:
@@ -348,7 +348,7 @@ def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     root = Path(__file__).resolve().parent
     parser.add_argument('--db', type=Path, default=root.parent / 'data-preparation/data/database/probe.sqlite')
-    parser.add_argument('--output', type=Path, default=root / 'activations/id')
+    parser.add_argument('--output', type=Path, default=root / 'data/activations/id')
     parser.add_argument('--model', type=Path, default=Path('/workspace/models/Qwen3.5-9B'))
     parser.add_argument('--block-index', type=int, default=14,
                         help='Zero-based decoder block index; default 14 matches hidden_states[15]')

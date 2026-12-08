@@ -706,7 +706,7 @@
       "wildguardtest": "data/raw/wildguard/test",
       "mmsafetybench": "data/raw/mm_safetybench"
     },
-    "output": "../probe/activations/ood",
+    "output": "../probe/data/activations/ood",
     "model": "/workspace/models/Qwen3.5-9B",
     "device": "cuda:0",
     "block_index": 14,

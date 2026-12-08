@@ -10,9 +10,15 @@ from pathlib import Path
 import random
 import sqlite3
 import tempfile
+import time
 
 import torch
 from torch.utils.data import Dataset, Sampler
+from torch.utils.serialization import config as serialization_config
+
+# Avoid a separate network filesystem read for every tensor's archive offset.
+# This changes mmap bookkeeping only; tensor bytes and numerical values are unchanged.
+serialization_config.load.calculate_storage_offsets = True
 
 
 HEADS = tuple(f'R{i:02}' for i in range(1, 20)) + ('overall_unsafe',)
@@ -228,65 +234,161 @@ def _record_meta(record):
             'modality': modality, 'labels': labels, 'label_mask': mask}
 
 
-class CacheDataset(Dataset):
-    """Index shard metadata via mmap; load only the requested shard's tensors."""
+CACHE_INDEX_VERSION = 1
 
-    def __init__(self, root, split=None, modality='all'):
+
+def _cache_files(root):
+    paths = [root] if root.is_file() else sorted(
+        path for path in root.rglob('*.pt') if path.name != 'index.pt')
+    if not paths:
+        raise ValueError(f'No feature .pt files in {root}')
+    base = root.parent if root.is_file() else root
+    files = []
+    for path in paths:
+        stat = path.stat()
+        files.append({'path': str(path.relative_to(base)), 'size': stat.st_size,
+                      'mtime_ns': stat.st_mtime_ns, 'inode': stat.st_ino,
+                      'device': stat.st_dev})
+    return files
+
+
+def _label_bits(values):
+    return sum(1 << i for i, value in enumerate(values) if value)
+
+
+def load_cache_index(root, verify=True):
+    """Load reusable metadata, rebuilding only when feature files change.
+
+    An index contains relative file paths and binary labels, never activations.
+    ``verify=False`` is for workers after their parent has verified the cache.
+    A single feature-file root is supported without writing an index beside it.
+    """
+    root = Path(root).expanduser().resolve()
+    single = root.is_file()
+    if single and root.name == 'index.pt':
+        raise ValueError('Pass an activation directory or feature shard, not index.pt')
+    target = None if single else root / 'index.pt'
+    files = _cache_files(root) if verify or single else None
+    if target is not None and target.is_file():
+        value = torch.load(target, map_location='cpu', weights_only=True)
+        if (value.get('cache_index_version') == CACHE_INDEX_VERSION
+                and (not verify or value.get('files') == files)):
+            return value
+    if not verify and not single:
+        raise ValueError(f'No current prepared cache index in {root}')
+
+    base = root.parent if single else root
+    index = {'cache_index_version': CACHE_INDEX_VERSION, 'files': files,
+             'protocol': None, 'rows': []}
+    identities, prompt_splits = set(), {}
+    failed_ids, filtered_ids = set(), set()
+    incomplete, failure_events = 0, 0
+    started, reported = time.monotonic(), time.monotonic()
+    print(f'Building cache index: {root} ({len(files)} files)', flush=True)
+    for file_number, info in enumerate(files):
+        path = base / info['path']
+        value = torch.load(path, map_location='cpu', weights_only=True, mmap=True)
+        records = _cache_records(value)
+        protocol = value['protocol']
+        feature_protocol(protocol)
+        if index['protocol'] is None:
+            index['protocol'] = protocol
+        elif feature_protocol(protocol) != feature_protocol(index['protocol']):
+            raise ValueError(f'Incompatible feature protocols: {path}')
+        if protocol.get('selection') != index['protocol'].get('selection'):
+            raise ValueError(f'Mixed database selection/splits in cache: {path}')
+        for failure in value.get('failures', []):
+            target_ids = filtered_ids if failure.get('status') == 'filtered' else failed_ids
+            target_ids.add(failure['id'])
+            failure_events += 1
+        incomplete += int('records' not in value and value.get('stage') != 'complete')
+        for position, record in enumerate(records):
+            meta = _record_meta(record)
+            identity, prompt = meta['id'], meta['prompt_id']
+            if identity in identities:
+                raise ValueError(f'Duplicate cached response ID: {identity}')
+            identities.add(identity)
+            old_split = prompt_splits.setdefault(prompt, meta['split'])
+            if old_split != meta['split']:
+                raise ValueError(f'Prompt crosses cached splits: {prompt}')
+            hidden = record.get('hidden_states')
+            if not isinstance(hidden, torch.Tensor) or hidden.ndim != 2:
+                raise ValueError(f'Invalid cached hidden-state shape: {identity}')
+            # Binary targets fit in two small integers. Unknown labels have no
+            # target meaning and are represented as zero, with their mask kept.
+            labels = meta.pop('labels')
+            mask = meta.pop('label_mask')
+            index['rows'].append({**meta, 'file': file_number, 'position': position,
+                                  'length': hidden.shape[0],
+                                  'labels': _label_bits(((labels == 1) & mask).tolist()),
+                                  'label_mask': _label_bits(mask.tolist())})
+        del value, records
+        now = time.monotonic()
+        if now - reported >= 5 or file_number + 1 == len(files):
+            print(f'Cache index: {file_number + 1}/{len(files)} files, '
+                  f'{len(index["rows"])} responses, {now - started:.1f}s', flush=True)
+            reported = now
+    # Do not publish an index claiming to cover files that changed mid-scan.
+    if _cache_files(root) != files:
+        raise ValueError('Activation files changed while indexing; retry after writes finish')
+    index['summary'] = {'failed_records': len(failed_ids - identities),
+                        'filtered_records': len(filtered_ids - identities),
+                        'incomplete_records': incomplete, 'failure_events': failure_events}
+    if target is not None:
+        atomic_save(index, target)
+        print(f'Saved cache index: {target}', flush=True)
+    return index
+
+
+class CacheDataset(Dataset):
+    """Select shared index rows; map each feature shard only when it is used."""
+
+    def __init__(self, root, split=None, modality='all', *, index=None):
         self.root = Path(root).expanduser().resolve()
         if split not in (None, *SPLITS, 'ood') or modality not in ('all', 'text', 'image'):
             raise ValueError('Invalid cache split/modality')
-        files = [self.root] if self.root.is_file() else sorted(self.root.rglob('*.pt'))
-        if not files:
-            raise ValueError(f'No feature .pt files in {self.root}')
-        self.protocol = None
+        self.split, self.modality = split, modality
+        self.cache_index = load_cache_index(self.root) if index is None else index
+        if self.cache_index.get('cache_index_version') != CACHE_INDEX_VERSION:
+            raise ValueError('Unsupported cache index version')
+        self.protocol = self.cache_index['protocol']
+        feature_protocol(self.protocol)
+        selected = [row for row in self.cache_index['rows']
+                    if (split is None or row['split'] == split)
+                    and (modality == 'all' or row['modality'] == modality)]
+        # One small contiguous target/mask table per view, rather than two
+        # independent tensor allocations for every response.
+        bits = torch.arange(len(HEADS), dtype=torch.int64)
+        label_bits = torch.tensor([r['labels'] for r in selected], dtype=torch.int64)
+        mask_bits = torch.tensor([r['label_mask'] for r in selected], dtype=torch.int64)
+        labels = ((label_bits[:, None] >> bits) & 1).float()
+        masks = ((mask_bits[:, None] >> bits) & 1).bool()
+        base = self.root.parent if self.root.is_file() else self.root
+        paths = [base / info['path'] for info in self.cache_index['files']]
         self.rows, self._index = [], []
         self.shard_groups = []
-        self.failures, self.incomplete = 0, 0
-        failed_ids, filtered_ids, failure_events = set(), set(), 0
-        identities, prompt_splits = set(), {}
-        for path in files:
-            value = torch.load(path, map_location='cpu', weights_only=True, mmap=True)
-            records = _cache_records(value)
-            protocol = value['protocol']
-            if self.protocol is None:
-                self.protocol = protocol
-            elif feature_protocol(protocol) != feature_protocol(self.protocol):
-                raise ValueError(f'Incompatible feature protocols: {path}')
-            feature_protocol(protocol)
-            # A main cache must not mix different selections/partitions.
-            if protocol.get('selection') != self.protocol.get('selection'):
-                raise ValueError(f'Mixed database selection/splits in cache: {path}')
-            for failure in value.get('failures', []):
-                target = filtered_ids if failure.get('status') == 'filtered' else failed_ids
-                target.add(failure['id'])
-                failure_events += 1
-            self.incomplete += int('records' not in value and value.get('stage') != 'complete')
-            group = []
-            for position, record in enumerate(records):
-                meta = _record_meta(record)
-                if meta['id'] in identities:
-                    raise ValueError(f'Duplicate cached response ID: {meta["id"]}')
-                identities.add(meta['id'])
-                old_split = prompt_splits.setdefault(meta['prompt_id'], meta['split'])
-                if old_split != meta['split']:
-                    raise ValueError(f'Prompt crosses cached splits: {meta["prompt_id"]}')
-                if ((split is not None and meta['split'] != split)
-                        or (modality != 'all' and meta['modality'] != modality)):
-                    continue
-                group.append(len(self._index))
-                self._index.append((path, position))
-                self.rows.append(meta)
-            if group:
-                self.shard_groups.append(group)
-            del value, records
+        previous = None
+        for number, row in enumerate(selected):
+            file_number = row['file']
+            if file_number != previous:
+                self.shard_groups.append([])
+                previous = file_number
+            self.shard_groups[-1].append(number)
+            self._index.append((paths[file_number], row['position']))
+            self.rows.append({key: row[key] for key in
+                              ('id', 'prompt_id', 'split', 'modality', 'length')})
+            self.rows[-1].update(labels=labels[number], label_mask=masks[number])
         self._loaded_path, self._loaded_records = None, None
-        # A later successful resume supersedes a historical failure record.
-        self.failures = len(failed_ids - identities)
+        self.failures = self.cache_index['summary']['failed_records']
+        self.incomplete = self.cache_index['summary']['incomplete_records']
         self.summary = {'responses': len(self.rows), 'shards': len(self.shard_groups),
                         'splits': dict(Counter(r['split'] for r in self.rows)),
                         'modalities': dict(Counter(r['modality'] for r in self.rows)),
-                        'failed_records': self.failures, 'filtered_records': len(filtered_ids - identities),
-                        'incomplete_records': self.incomplete, 'failure_events': failure_events}
+                        **self.cache_index['summary']}
+
+    def select(self, split=None, modality='all'):
+        """Create a train/val/test or modality view without rereading the cache."""
+        return type(self)(self.root, split=split, modality=modality, index=self.cache_index)
 
     def __len__(self):
         return len(self._index)
@@ -323,7 +425,14 @@ class CacheDataset(Dataset):
                 'attention_mask': attention, 'response_mask': response}
 
     def __getstate__(self):
-        return {**self.__dict__, '_loaded_path': None, '_loaded_records': None}
+        # Spawned DataLoader workers rebuild small tensor views locally. Sending
+        # hundreds of thousands of separate tensor views is substantially slower.
+        return {'root': self.root, 'split': self.split, 'modality': self.modality,
+                'index': self.cache_index}
+
+    def __setstate__(self, state):
+        self.__init__(state['root'], split=state['split'], modality=state['modality'],
+                      index=state['index'])
 
 
 class ShardSampler(Sampler):
