@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from contextlib import closing
 import json
 import logging
 import math
@@ -65,7 +66,7 @@ class SQLiteDataset(Dataset):
     """
 
     def __init__(self, db, modality='all', sources=None, max_prompts=None,
-                 seed=42, ratios=(0.8, 0.1, 0.1)):
+                 seed=42, ratios=(0.8, 0.1, 0.1), prompt_splits=None):
         self.path = Path(db).expanduser().resolve()
         if modality not in ('all', 'image', 'text'):
             raise ValueError('modality must be all, image or text')
@@ -76,6 +77,19 @@ class SQLiteDataset(Dataset):
             raise ValueError('Three nonnegative split ratios must sum to 1')
         if type(seed) is not int:
             raise ValueError('seed must be an integer')
+        fixed_splits = None
+        if prompt_splits is not None:
+            if max_prompts is not None:
+                raise ValueError('max_prompts cannot be used with fixed prompt splits')
+            prompt_splits = Path(prompt_splits).expanduser().resolve()
+            with closing(read_connection(prompt_splits)) as split_db:
+                fixed_splits = {}
+                for prompt_id, split in split_db.execute('SELECT prompt_id,split FROM prompt_splits'):
+                    if not prompt_id or prompt_id in fixed_splits or split not in SPLITS:
+                        raise ValueError(f'Invalid or duplicate fixed split for prompt {prompt_id!r}')
+                    fixed_splits[prompt_id] = split
+            if not fixed_splits:
+                raise ValueError('Fixed prompt splits contain no prompts')
         sources = sorted(set(sources or ()))
         clauses = ['r.label IS NOT NULL', 'length(trim(r.text)) > 0']
         if modality != 'all':
@@ -93,6 +107,8 @@ class SQLiteDataset(Dataset):
         db_conn = read_connection(self.path)
         try:
             for row in db_conn.execute(query, sources):
+                if fixed_splits is not None and row['prompt_id'] not in fixed_splits:
+                    continue
                 try:
                     labels, mask = response_labels(row['label'])
                 except (ValueError, TypeError) as exc:
@@ -103,20 +119,26 @@ class SQLiteDataset(Dataset):
                                    'modality': 'image' if row['image_count'] else 'text'})
         finally:
             db_conn.close()
-        prompts = sorted({r['prompt_id'] for r in candidates})
-        random.Random(seed).shuffle(prompts)
-        if max_prompts is not None:
-            prompts = prompts[:max_prompts]
-        first = int(len(prompts) * ratios[0])
-        second = first + int(len(prompts) * ratios[1])
-        split = {pid: 'train' if i < first else 'val' if i < second else 'test'
-                 for i, pid in enumerate(prompts)}
+        candidate_prompts = {row['prompt_id'] for row in candidates}
+        if fixed_splits is not None:
+            split = {prompt_id: fixed_splits[prompt_id] for prompt_id in candidate_prompts}
+        else:
+            prompts = sorted(candidate_prompts)
+            random.Random(seed).shuffle(prompts)
+            if max_prompts is not None:
+                prompts = prompts[:max_prompts]
+            first = int(len(prompts) * ratios[0])
+            second = first + int(len(prompts) * ratios[1])
+            split = {pid: 'train' if i < first else 'val' if i < second else 'test'
+                     for i, pid in enumerate(prompts)}
         self.rows = [{**row, 'split': split[row['prompt_id']]} for row in candidates
                      if row['prompt_id'] in split]
         self.selection = {'db': str(self.path), 'modality': modality, 'sources': sources,
                           'max_prompts': max_prompts, 'seed': seed, 'ratios': list(ratios)}
+        if fixed_splits is not None:
+            self.selection['prompt_splits'] = str(prompt_splits)
         self.invalid_labels = dict(invalid)
-        self.summary = {'prompts': len(prompts), 'responses': len(self.rows),
+        self.summary = {'prompts': len(split), 'responses': len(self.rows),
                         'prompt_splits': dict(Counter(split.values())),
                         'response_splits': dict(Counter(r['split'] for r in self.rows)),
                         'modalities': dict(Counter(r['modality'] for r in self.rows)),

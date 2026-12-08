@@ -298,7 +298,7 @@ def run_rank(rank, world_size, device, args, expected, completed, dataset=None, 
     logging.basicConfig(level=logging.INFO, format=f'%(asctime)s rank={rank} %(levelname)s %(message)s')
     dataset = dataset if dataset is not None else SQLiteDataset(
         args.db, modality=args.modality, sources=args.sources, max_prompts=args.max_prompts,
-        seed=args.seed, ratios=tuple(args.ratios),
+        seed=args.seed, ratios=tuple(args.ratios), prompt_splits=args.prompt_splits,
     )
     writer = ShardWriter(args.output, rank, expected, dataset.selection, args.shard_tokens)
     counts, images, pending = Counter(), {}, []
@@ -360,6 +360,7 @@ def arguments(argv=None):
     parser.add_argument('--modality', choices=('all', 'image', 'text'), default='all')
     parser.add_argument('--sources', nargs='+')
     parser.add_argument('--max-prompts', type=int)
+    parser.add_argument('--prompt-splits', type=Path, help='SQLite cohort with fixed splits by prompt ID')
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--ratios', nargs=3, type=float, default=(0.8, 0.1, 0.1), metavar=('TRAIN', 'VAL', 'TEST'))
     parser.add_argument('--resume', action='store_true')
@@ -368,6 +369,8 @@ def arguments(argv=None):
         parser.error('batch-size and shard-tokens must be positive')
     if args.max_prompts is not None and args.max_prompts <= 0:
         parser.error('max-prompts must be positive')
+    if args.prompt_splits is not None and args.max_prompts is not None:
+        parser.error('--max-prompts cannot be combined with --prompt-splits')
     for key in ('db', 'model', 'output'):
         setattr(args, key, getattr(args, key).expanduser().resolve())
     return args
@@ -388,7 +391,8 @@ def main(argv=None):
             devices = [args.device]
         expected = protocol(args.model, args.block_index, args.cache_dtype, devices[0])
         dataset = SQLiteDataset(args.db, modality=args.modality, sources=args.sources,
-                                max_prompts=args.max_prompts, seed=args.seed, ratios=tuple(args.ratios))
+                                max_prompts=args.max_prompts, seed=args.seed, ratios=tuple(args.ratios),
+                                prompt_splits=args.prompt_splits)
         if not len(dataset):
             raise ValueError('No labeled responses match the requested filters')
         args.output.mkdir(parents=True, exist_ok=True)
