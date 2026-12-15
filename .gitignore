@@ -1,5 +1,7 @@
 data/
 __pycache__/
+*.pyc
 tmp/
 judge-eval
 data-legacy-*
+data-preparation/rare-prompts/config.local.json
