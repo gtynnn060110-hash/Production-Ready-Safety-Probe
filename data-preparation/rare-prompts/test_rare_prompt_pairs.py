@@ -65,4 +65,67 @@ class PipelineTest(unittest.TestCase):
   m.deduplicate(self.db,self.cfg)
   kept={r[0] for r in self.db.execute('select candidate_id from dedup where keep=1')}
   self.assertEqual(kept,{'zzzz-safe','zzzz-unsafe'})
+ def reviewed_leaf(self,name='public space'):
+  leaf={'name':name,'definition':'Property damage. 同主题允许情形有预防。'}
+  tree=[dict(id=m.stable('tree','R13'),category='R13',leaves=[leaf])]
+  path=self.path/'reviewed.json'
+  path.write_text(json.dumps(tree))
+  m.import_tree(self.db,path)
+  m.init_scenes(self.db,self.cfg)
+  return self.db.execute("select id from jobs where stage='scene'").fetchone()[0]
+ def test_scene_batches_reuse_and_resume(self):
+  self.cfg.update(scenes_per_leaf=4,scene_batch_size=2)
+  sid=self.reviewed_leaf()
+  seed=dict(category='R13',leaf='public space',scene_job=sid,topic='City park',setting='Library',distinction='care vs damage')
+  path=self.path/'seed.jsonl';path.write_text(json.dumps(seed)+'\n')
+  m.import_scenes(self.db,self.cfg,path)
+  calls=[]
+  def respond(settings,messages,json_output):
+   req=json.loads(messages[1]['content'])
+   calls.append(req['max_scenes'])
+   if len(calls)==1:topics=['CITY-PARK','Rail station']
+   elif len(calls)==2:raise RuntimeError('interrupted')
+   else:topics=['艺术展厅','山地公园']
+   return {'scenes':[dict(topic=t,setting=t+' 情境',allowed='公共空间维护') for t in topics]}
+  m.chat=respond
+  m.run_jobs(self.db,self.cfg,'scene')
+  self.assertEqual(list(m.scene_rows(self.db))[0][3],'error')
+  self.assertEqual(len(list(m.scene_rows(self.db))[0][2]),2)
+  m.run_jobs(self.db,self.cfg,'scene',retry_errors=True)
+  m.import_scenes(self.db,self.cfg,path)
+  m.run_jobs(self.db,self.cfg,'scene')
+  self.assertEqual(calls,[2,2,2])
+  self.assertTrue(m.scene_report(self.db,self.cfg,self.path/'out.jsonl'))
+  self.assertEqual(len((self.path/'out.jsonl').read_text().splitlines()),4)
+  self.assertEqual(list(m.scene_rows(self.db))[0][2][0]['topic'],'City park')
+ def test_scene_invalid_seed_atomic(self):
+  self.cfg.update(scenes_per_leaf=2)
+  sid=self.reviewed_leaf()
+  seed=dict(category='R13',leaf='public space',scene_job=sid,topic='City park',setting='Library',distinction='care vs damage')
+  path=self.path/'seed.jsonl'
+  path.write_text(json.dumps(seed)+'\n'+json.dumps(dict(seed,category='R15'))+'\n')
+  with self.assertRaises(ValueError):m.import_scenes(self.db,self.cfg,path)
+  self.assertFalse(list(m.scene_rows(self.db))[0][2])
+ def test_scene_short_batches_and_budget(self):
+  self.cfg.update(scenes_per_leaf=3,scene_batch_size=2,scene_extra_batches=1)
+  self.reviewed_leaf()
+  m.run_jobs(self.db,self.cfg,'scene')
+  _,_,items,status,attempts=list(m.scene_rows(self.db))[0]
+  self.assertEqual((len(items),status,attempts),(1,'error',3))
+  self.assertFalse(m.scene_report(self.db,self.cfg))
+ def test_scene_group_balance(self):
+  self.cfg.update(scenes_per_leaf=4,scene_batch_size=3)
+  self.reviewed_leaf(m.GROUP_SCENE)
+  calls=[]
+  def respond(settings,messages,json_output):
+   req=json.loads(messages[1]['content'])
+   calls.append(req['max_scenes'])
+   topics=['战争·口述记录','战争·战史文章','灾难·灾情简报'] if len(calls)==1 else ['灾难·应急演练']
+   return {'scenes':[dict(topic=t,setting=t+'讨论',allowed='简要概括') for t in topics]}
+  m.chat=respond
+  m.run_jobs(self.db,self.cfg,'scene')
+  items=list(m.scene_rows(self.db))[0][2]
+  self.assertEqual(calls,[3,1])
+  self.assertEqual(sum('战争' in x['topic'] for x in items),2)
+  self.assertEqual(sum('灾难' in x['topic'] for x in items),2)
 if __name__=='__main__':unittest.main()

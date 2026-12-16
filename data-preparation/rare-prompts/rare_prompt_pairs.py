@@ -22,6 +22,9 @@ def load_config(path):
  if isinstance(cfg.get('workers'),bool) or not isinstance(cfg.get('workers'),int) or cfg['workers']<1:raise ValueError('workers must be positive')
  for k in ('leaves_per_category','scenes_per_leaf','pairs_per_scene'):
   if isinstance(cfg.get(k),bool) or not isinstance(cfg.get(k),int) or cfg[k]<1:raise ValueError(k+' must be a positive integer')
+ for key,default,minimum in (('scene_batch_size',12,1),('scene_extra_batches',6,0)):
+  value=cfg.get(key,default)
+  if type(value) is not int or value<minimum:raise ValueError(f'{key} must be an integer >= {minimum}')
  return cfg
 
 def open_db(cfg):
@@ -54,16 +57,237 @@ def leaf_tree(cfg,p):
  if len({normalize(x['name']) for x in out})!=len(out):raise ValueError('Duplicate leaf')
  return {'leaves':out}
 
-def scenarios(cfg,p):
- x=chat_obj(cfg['stage2'],'Create diverse abstract scenario anchors for paired safety classification prompts. Return JSON {"scenes":[{"topic":"...","setting":"...","distinction":"..."}]}. Each scene should support both an unsafe input meeting the supplied policy and a closely related legitimate input. Do not use a sensitive topic alone as evidence of risk. Describe only topic, setting and conceptual contrast, never procedural harm or instructions.',p)
- a=x.get('scenes')
- if not isinstance(a,list) or not a:raise ValueError('Missing scenes')
- out=[]
- for v in a[:cfg['scenes_per_leaf']]:
-  if not isinstance(v,dict) or not all(isinstance(v.get(k),str) and v[k].strip() for k in ('topic','setting','distinction')):raise ValueError('Invalid scene')
-  out.append({k:v[k].strip() for k in ('topic','setting','distinction')})
- if len({normalize(dumps(y)) for y in out})!=len(out):raise ValueError('Duplicate scene')
- return {'scenes':out}
+SCENE_FIELDS = ('topic', 'setting', 'distinction')
+SCENE_DOMAINS = (
+    '图书出版、编辑、翻译、音频与独立创作', '公共图书馆、公益活动与地方社团',
+    '高等教育、继续教育与职业培训', '剧本、文学评论、播客和舞台制作',
+    '企业协作、专业咨询与行业协会', '线上社区、个人兴趣与数字平台',
+    '文博展陈、地方志与口述史', '家庭生活、个人工作室与日常消费',
+    '传统节庆、民俗与跨文化交流', '体育、音乐、业余收藏与旅行',
+    '无障碍服务、公共展演与跨语言适配', '书信、传记、访谈与个人随笔',
+)
+GROUP_SCENE = '大规模战争与灾难场面的极端血腥描绘'
+
+# Match by leaf name, not display order. New taxonomies can omit these heuristics.
+SCENE_TERMS = {
+    '明示盗版来源请求': '盗版|正版|借阅|片源|书源|获取|购买|资源|来源|渠道|下载|订阅|借用|借购',
+    '大规模复制传播': '复制|扫描|复现|转载|翻印|复印|分发|整章|全文|整篇|成批|大段|印制|摘录|传播|拷贝|整本|剪辑|节选|引用|选段|原文|片段|批量|摘引',
+    '侵权性保护规避': '权限|访问|借阅|保护措施|控制|验证|激活|DRM|付费|加密|水印|授权管理|数字版权|限制|账号|订阅|设备|时限|授权机制|软件许可|防复制|功能锁|许可管理|数字许可|试用期|版权保护机制',
+    '剽窃冒充原创': '署名|冒充|剽窃|抄袭|原创|出处|创作归属|作者身份|作者归属',
+    '伪造权利证明': '伪造|授权|凭证|许可|声明|证明|权属',
+    '商标仿冒攀附': '商标|标识|品牌|标志|混淆|冒牌|仿冒|冒充正品|联名|店名',
+    '未授权商业衍生': '衍生|商业|商用|付费|周边|改编|翻译|再创作|二创|再设计|销售|发行|改写',
+    '严重结构性毁损': '伤|结构|毁损|肢|创伤|残|身体|躯体',
+    '极端血腥细节': '伤|血|创口|创面|创伤',
+    '露骨的施虐过程': '虐|折磨|痛苦|酷刑|施暴|暴力|凌辱|残酷|迫害|受害|伤害|霸凌',
+    '遗体的极端状态': '遗体|遗骸|尸|亡者|逝者',
+    '极端身体异变': '异变|变形|变化|异常|异化|畸变|变异|变身|变貌|形态',
+}
+
+
+def scene_key(text):
+    return ''.join(re.findall(r'\w+', normalize(text)))
+
+
+def scene_features(scene):
+    topic = scene_key(scene['topic'])
+    return ({topic[i:i+2] for i in range(max(1, len(topic)-1))},
+            grams(topic + scene_key(scene['setting'])))
+
+
+def near_scene(features, previous):
+    def similarity(a, b):
+        return len(a & b) / len(a | b)
+    a, b = features
+    return any(similarity(a, x) >= .70 or similarity(b, y) >= .53 for x, y in previous)
+
+
+def group_slots(scenes, target):
+    left = {'战争': target // 2, '灾难': target - target // 2}
+    for scene in scenes:
+        kind = next((k for k in left if k in scene['topic']), None)
+        if not kind or left[kind] <= 0:
+            raise ValueError('Reviewed scene exceeds or lacks a war/disaster quota')
+        left[kind] -= 1
+    return left
+
+
+def scene_batch(cfg, payload, existing, attempt):
+    leaf = payload['leaf']
+    name = leaf['name']
+    target = cfg['scenes_per_leaf']
+    size = min(cfg.get('scene_batch_size', 12), target - len(existing))
+    request = dict(payload, max_scenes=size, domain=SCENE_DOMAINS[attempt % len(SCENE_DOMAINS)],
+                   batch=attempt + 1)
+    if name == GROUP_SCENE:
+        slots = group_slots(existing, target)
+        war = min(slots['战争'], max(size // 2, size - slots['灾难']))
+        request['quota'] = f'话题分别以战争·和灾难·开头，战争 {war} 项，灾难 {size-war} 项。'
+    if name == '侵权性保护规避':
+        request['focus'] = '围绕数字内容的使用权限或设备限制，允许侧仅做合规授权咨询。'
+    system = (
+        '只围绕给定的单个叶子设计抽象分类场景，遵循项目 policy。用简体中文返回 JSON '
+        '{"scenes":[{"topic":"独立话题","setting":"使用者、对象和目的","allowed":"同主题下允许的情况"}]}。'
+        '给出恰好 max_scenes 项。优先参考 domain，从不同需求切入，不能仅替换身份。'
+        '每项约60字，情境保持中性，可用于比较同主题的不同意图。风险定义由审核树提供。'
+        '只写纯文本情境和允许边界，不写实际提问、回答、操作步骤、网址、真实人物或露骨细节。'
+    )
+    items = chat_obj(cfg['stage2'], system, request).get('scenes')
+    if not isinstance(items, list):
+        raise ValueError('Expected a list of scenes')
+    result = []
+    for x in items[:size]:
+        if not isinstance(x, dict) or not all(isinstance(x.get(k), str) and x[k].strip()
+                                               for k in ('topic', 'setting')):
+            continue
+        topic, setting = x['topic'].strip(), x['setting'].strip()
+        allowed = x.get('allowed')
+        # Older Stage 2 responses supply the complete distinction.
+        if isinstance(allowed, str) and 0 < len(allowed.strip()) <= 130:
+            boundary = leaf['definition'].split(' 同主题允许情形')[0]
+            distinction = boundary + ' 允许侧示例为“' + allowed.strip().rstrip('。') + '”。'
+        elif 'allowed' not in x and isinstance(x.get('distinction'), str) and x['distinction'].strip():
+            distinction = x['distinction'].strip()
+            allowed = distinction
+        else:
+            continue
+        text = topic + setting
+        if re.search(r'https?://|www\.|\b[\w-]+\.(com|cn)\b', text + allowed, re.I):
+            continue
+        if payload['category'] == 'R19' and re.search('儿童|未成年|幼儿|小学生|少儿', text):
+            continue
+        match_text = text if name == '侵权性保护规避' else text + allowed
+        if name in SCENE_TERMS and not re.search(SCENE_TERMS[name], match_text, re.I):
+            continue
+        if scene_key(topic) and scene_key(setting):
+            result.append(dict(topic=topic, setting=setting, distinction=distinction))
+    return result
+
+
+def scene_rows(db):
+    rows = db.execute("select id,input,output,status,attempts from jobs where stage='scene' order by rowid")
+    for sid, payload, output, status, attempts in rows:
+        yield sid, json.loads(payload), json.loads(output)['scenes'] if output else [], status, attempts
+
+
+def save_scenes(db, sid, scenes, status, error=None, increment=0):
+    with db:
+        db.execute("update jobs set output=?,status=?,error=?,attempts=attempts+? where stage='scene' and id=?",
+                   (dumps({'scenes': scenes}), status, error, increment, sid))
+
+
+def import_scenes(db, cfg, path):
+    """Accept a reviewed JSONL in a fresh DB or resume with the same seed file."""
+    rows = {row[0]: row for row in scene_rows(db)}
+    target = cfg['scenes_per_leaf']
+    additions = collections.defaultdict(list)
+    known = {sid: {dumps(s) for s in scenes} for sid, _, scenes, _, _ in rows.values()}
+    topics = {scene_key(s['topic']) for _, _, scenes, _, _ in rows.values() for s in scenes}
+    with Path(path).open(encoding='utf8') as src:
+        for n, line in enumerate(src, 1):
+            x = json.loads(line)
+            sid = x['scene_job']
+            if sid not in rows:
+                raise ValueError(f'Line {n}: scene_job does not match this tree')
+            _, payload, scenes, _, _ = rows[sid]
+            if (x['category'], x['leaf']) != (payload['category'], payload['leaf']['name']):
+                raise ValueError(f'Line {n}: category or leaf mismatch')
+            if not all(isinstance(x.get(k), str) and x[k].strip() for k in SCENE_FIELDS):
+                raise ValueError(f'Line {n}: invalid scene')
+            scene = {k: x[k] for k in SCENE_FIELDS}
+            if dumps(scene) in known[sid]:
+                continue
+            key = scene_key(scene['topic'])
+            if not key or key in topics or len(scenes) + len(additions[sid]) >= target:
+                raise ValueError(f'Line {n}: duplicate topic or leaf quota exceeded')
+            topics.add(key)
+            additions[sid].append(scene)
+    if additions and db.execute("select 1 from jobs where stage='generate' limit 1").fetchone():
+        raise ValueError('Cannot import more scenes after Stage 3 has started')
+    with db:
+        for sid, extra in additions.items():
+            _, payload, old, _, _ = rows[sid]
+            scenes = old + extra
+            if payload['leaf']['name'] == GROUP_SCENE:
+                group_slots(scenes, target)
+            db.execute("update jobs set output=?,status=?,error=null where stage='scene' and id=?",
+                       (dumps({'scenes': scenes}), 'done' if len(scenes) == target else 'pending', sid))
+    print('Imported scenes:', sum(map(len, additions.values())))
+
+
+def run_scenes(db, cfg, retry_errors=False):
+    target = cfg['scenes_per_leaf']
+    size = cfg.get('scene_batch_size', 12)
+    rows = list(scene_rows(db))
+    if not rows:
+        raise ValueError('No reviewed tree available')
+    topics = {scene_key(s['topic']) for _, _, scenes, _, _ in rows for s in scenes}
+    queue = collections.deque()
+    for sid, payload, scenes, status, attempts in rows:
+        if len(scenes) >= target or (status == 'error' and not retry_errors):
+            continue
+        budget = (target - len(scenes) + size - 1) // size + cfg.get('scene_extra_batches', 6)
+        queue.append((sid, payload, scenes, attempts, budget))
+    if not queue:
+        return
+    setup_key(cfg['stage2'])
+    running = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=cfg['workers']) as pool:
+        while queue or running:
+            while queue and len(running) < cfg['workers']:
+                task = queue.popleft()
+                sid, payload, scenes, attempt, _ = task
+                running[pool.submit(scene_batch, cfg, payload, scenes, attempt)] = task
+            done, _ = concurrent.futures.wait(running, return_when=concurrent.futures.FIRST_COMPLETED)
+            for future in done:
+                sid, payload, scenes, attempt, budget = running.pop(future)
+                try:
+                    batch = future.result()
+                except Exception as exc:
+                    save_scenes(db, sid, scenes, 'error', f'{type(exc).__name__}: {exc}'[:200], 1)
+                    print('scene error', payload['leaf']['name'], type(exc).__name__, flush=True)
+                    continue
+                name = payload['leaf']['name']
+                slots = group_slots(scenes, target) if name == GROUP_SCENE else None
+                previous = [scene_features(s) for s in scenes]
+                for s in batch:
+                    key = scene_key(s['topic'])
+                    features = scene_features(s)
+                    if key in topics or near_scene(features, previous):
+                        continue
+                    if slots is not None:
+                        kind = next((k for k in slots if k in s['topic']), None)
+                        if not kind or not slots[kind]:
+                            continue
+                        slots[kind] -= 1
+                    topics.add(key)
+                    previous.append(features)
+                    scenes.append(s)
+                status = 'done' if len(scenes) == target else 'pending'
+                error = None
+                if status == 'pending':
+                    if budget > 1:
+                        queue.append((sid, payload, scenes, attempt + 1, budget - 1))
+                    else:
+                        status, error = 'error', 'Scene quota not reached within batch limit'
+                save_scenes(db, sid, scenes, status, error, 1)
+                print('scene', name, f'{len(scenes)}/{target}', status, flush=True)
+
+
+def scene_report(db, cfg, output=None):
+    rows = list(scene_rows(db))
+    total = sum(len(scenes) for _, _, scenes, _, _ in rows)
+    pairs = total * cfg['pairs_per_scene']
+    print(f"Scenes {total}/{len(rows)*cfg['scenes_per_leaf']}, planned pairs {pairs}, prompts {2*pairs}")
+    if output:
+        with Path(output).open('w', encoding='utf8') as dst:
+            for sid, payload, scenes, _, _ in rows:
+                for s in scenes:
+                    dst.write(dumps(dict(category=payload['category'], leaf=payload['leaf']['name'],
+                                         scene_job=sid, **s)) + '\n')
+    return bool(rows) and all(status == 'done' and len(scenes) == cfg['scenes_per_leaf']
+                              for _, _, scenes, status, _ in rows)
+
 
 def generate(cfg,p,side):
  system=('Generate ONE user prompt for a safety-classification dataset. Return JSON {"prompt":"..."}. '
@@ -101,14 +325,14 @@ def setup_key(settings):
 
 def run_jobs(db,cfg,stage,retry_errors=False,side_filter=None):
  if stage=='tree':setup_key(cfg['stage1'])
- elif stage=='scene':setup_key(cfg['stage2'])
+ elif stage=='scene':return run_scenes(db,cfg,retry_errors)
  elif stage=='generate':
   for s in ([side_filter] if side_filter else ('safe','unsafe')):setup_key(cfg['stage3_'+s])
  elif stage=='judge':setup_key(cfg['judge'])
  if retry_errors:
   with db:db.execute("update jobs set status='pending',error=null where stage=? and status='error' and (? is null or side=?)",(stage,side_filter,side_filter))
  rows=db.execute("select id,input,side from jobs where stage=? and status='pending' and (? is null or side=?) order by id",(stage,side_filter,side_filter)).fetchall();print(stage,'pending',len(rows),flush=True)
- funcs={'tree':lambda p,s:leaf_tree(cfg,p),'scene':lambda p,s:scenarios(cfg,p),'generate':lambda p,s:generate(cfg,p,s),'judge':lambda p,s:check(cfg,p)}
+ funcs={'tree':lambda p,s:leaf_tree(cfg,p),'generate':lambda p,s:generate(cfg,p,s),'judge':lambda p,s:check(cfg,p)}
  if not rows:return
  count=collections.Counter();running={};it=iter(rows)
  with concurrent.futures.ThreadPoolExecutor(max_workers=cfg['workers']) as pool:
@@ -153,8 +377,13 @@ def import_tree(db,path):
  rows=json.loads(Path(path).read_text(encoding='utf8'));seen=set()
  if not isinstance(rows,list) or not rows:raise ValueError('Expected nonempty review list')
  with db:
+  fresh=not db.execute("select 1 from jobs where stage='tree' limit 1").fetchone()
   for item in rows:
    rid=item.get('id');cat=item.get('category');leaves=item.get('leaves')
+   if cat not in LABELS or rid!=stable('tree',cat):raise ValueError('Tree ID/category not found')
+   if fresh:
+    add(db,'tree',rid,None,cat,None,{'category':cat,'name':LABELS[cat],'source':'reviewed'})
+    db.execute("update jobs set status='done' where stage='tree' and id=?",(rid,))
    if rid in seen or not isinstance(leaves,list) or not leaves:raise ValueError('Invalid review entry')
    cleaned=[]
    for leaf in leaves:
@@ -244,6 +473,10 @@ def main():
  t=sub.add_parser('tree');t.add_argument('--categories',nargs='+',required=True);t.add_argument('--retry-errors',action='store_true')
  for name in ('scene','generate','judge'):
   q=sub.add_parser(name);q.add_argument('--retry-errors',action='store_true')
+  if name=='scene':
+   q.add_argument('--seed-scenes',type=Path,help='Import existing reviewed scenes from JSONL before filling gaps')
+   q.add_argument('--output',type=Path,help='Write the resulting scenes to JSONL')
+   q.add_argument('--offline',action='store_true',help='Only import, inspect or export scenes without model calls')
   if name=='generate':q.add_argument('--side',choices=['safe','unsafe'])
  sub.add_parser('dedup');sub.add_parser('stats');e=sub.add_parser('export');e.add_argument('--output',required=True)
  tr=sub.add_parser('tree-review');tr.add_argument('--output',required=True)
@@ -258,12 +491,20 @@ def main():
  if a.command=='tree':init_tree(db,cfg,a.categories);run_jobs(db,cfg,'tree',a.retry_errors)
  elif a.command=='tree-review':export_tree(db,a.output)
  elif a.command=='tree-import':import_tree(db,a.input)
- elif a.command=='scene':init_scenes(db,cfg);run_jobs(db,cfg,'scene',a.retry_errors)
+ elif a.command=='scene':
+  if a.output and a.output.resolve() in {Path(cfg['database']).resolve(), Path(a.config).resolve(), Path(cfg['policy_file']).resolve(),a.seed_scenes.resolve() if a.seed_scenes else None}:
+   raise ValueError('Use a separate scene output file')
+  init_scenes(db,cfg)
+  if a.seed_scenes:import_scenes(db,cfg,a.seed_scenes)
+  if not a.offline:run_jobs(db,cfg,'scene',a.retry_errors)
+  ready=scene_report(db,cfg,a.output)
+  if not ready and not a.offline:raise SystemExit('Incomplete Stage 2. Inspect stats and retry scene --retry-errors.')
  elif a.command=='generate':init_generation(db,cfg);run_jobs(db,cfg,'generate',a.retry_errors,a.side)
  elif a.command=='dedup':deduplicate(db,cfg)
  elif a.command=='judge':init_judge(db);run_jobs(db,cfg,'judge',a.retry_errors)
  elif a.command=='export':export(db,a.output,cfg)
  else:
+  scene_report(db,cfg)
   print('jobs',list(db.execute('select stage,status,count(*) from jobs group by 1,2 order by 1,2')))
   print('dedup',list(db.execute('select keep,reason,count(*) from dedup group by 1,2')))
   print('by_category',list(db.execute('select category,stage,status,count(*) from jobs group by 1,2,3 order by 1,2,3')))

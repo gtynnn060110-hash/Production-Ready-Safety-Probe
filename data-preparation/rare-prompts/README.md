@@ -33,6 +33,40 @@ printf '%s' "$task_key" > ~/.config/agent-probe/paratera-api-key
 unset task_key
 ```
 
+## 复用已审核的分类树和场景
+
+示例配置按每个子类 96 个场景、每个场景 2 对来规划，每对有 2 条 prompt。R15 的 7 个叶子与 R19 的 6 个叶子共 1,248 个场景，对应 2,496 对、4,992 条生成任务。实际通过量取决于生成、去重和评分结果。小规模试跑可在创建数据库前将 `scenes_per_leaf` 改为 4。
+
+查看本次已完成的 Stage 2 时可以直接使用对应的运行配置。
+
+```bash
+run=../data/rare-prompts-r15-r19-5k
+python rare_prompt_pairs.py --config "$run/config.json" stats
+```
+
+如需在空库中离线重建相同的任务计划，使用上面复制的 `config.local.json` 并确保其中的 `database` 指向新库。以下命令直接导入已审树和完整场景，不需要 API 密钥。
+
+```bash
+run=../data/rare-prompts-r15-r19-5k
+python rare_prompt_pairs.py --config config.local.json tree-import --input "$run/reviewed-trees.json"
+python rare_prompt_pairs.py --config config.local.json scene --offline --seed-scenes "$run/scenes.jsonl"
+python rare_prompt_pairs.py --config config.local.json stats
+```
+
+如果只复用最初的 52 个场景，在另一个已导入相同树的新库上运行以下命令。省略 `--offline` 会向 Stage 2 的模型请求缺少的场景并产生费用。
+
+```bash
+python rare_prompt_pairs.py --config config.local.json scene \
+  --seed-scenes ../data/rare-prompts-r15-r19-v1/scenes-reviewed.jsonl \
+  --output expanded-scenes.jsonl
+```
+
+- `--seed-scenes` 接受 JSONL。每行包含 `category`、`leaf`、`scene_job`、`topic`、`setting`、`distinction`。`scene_job` 由审核树中的类别和叶子内容确定。脚本会校验归属，跳过已导入的同一场景。已有的审核内容保留原文。
+- `scene_batch_size` 默认 12。每个叶子按剩余缺口分批生成中性场景和同主题允许情形，复用叶子风险定义。子类并行数由 `workers` 控制。每批保存进度，下次运行从已保存处继续。
+- 新候选按规范化话题全局去重。同一叶子内，话题的字符二元组 Jaccard 相似度达到 0.70，或话题和情境的字符三元组相似度达到 0.53 时跳过。R15、R19 已审叶子还按名称启用关键词筛查。群体场面按战争和灾难各半分配，奇数时灾难多 1 条。这些检查不能保证语义完全不同。
+- 每次运行每个叶子的请求批数上限为缺口除以批大小向上取整，再加 `scene_extra_batches`（默认 6）。仍缺场景时保留部分结果并报错，使用 `scene --retry-errors` 续跑。`scene --offline --output scenes-copy.jsonl` 可随时离线导出已有场景。导出请选择不同于输入文件的新路径。
+- 运行数据目录由 Git 忽略。换机器复用时需要复制审核树和场景 JSONL，或者自行完成 Stage 1。旧配置仍沿用其原有配额。
+
 ## 本地模型服务
 
 两个模型都可在服务器 `/workspace/models/` 下找到。示例使用两张卡分别服务一个 27B 模型，具体卡号先用 `nvidia-smi` 检查。使用已有 vLLM 0.18 环境；以下命令会实际占用 GPU，应在准备生成 Stage 3 时分别启动：
@@ -69,6 +103,6 @@ python rare_prompt_pairs.py --config config.local.json export --output ../data/r
 
 每个阶段保存到 `database` 中；重复运行只处理未完成工作。若要重新尝试某阶段的失败任务，在 `tree`、`scene`、`generate` 或 `judge` 后加 `--retry-errors`。阶段之间建议先看 `stats`，确认上一阶段没有失败。再产生新候选之后需要重新执行 `dedup`，再运行 `judge`。`generate --side safe` 或 `--side unsafe` 可以单独跑其中一侧。任何云端阶段都会发送相应文本并可能产生费用；若要从其他来源导入非合成内容，应先确认相应外发授权。
 
-每类别以配置的 8 个子类、每子类 4 个场景、每场景 2 对为上限，理论上至多 64 对（实际以模型输出、去重和 judge 为准）。导出结果包含 pair ID、目标类别、场景、各侧 prompt、生成模型、judge 模型及完整类别；某侧判分失败或与目标不符不会输出为配对成功。
+按示例配置，自动生成的树每类最多有 8 个叶子，每个叶子计划生成 192 对。导出结果包含 pair ID、目标类别、场景、各侧 prompt、生成模型、judge 模型及完整类别；某侧判分失败或与目标不符不会输出为配对成功。
 
 离线模拟测试：`python test_rare_prompt_pairs.py`。
